@@ -1,8 +1,8 @@
 diff --git a/jukebox/jukebox/download/youtube.cpp b/jukebox/jukebox/download/youtube.cpp
-index 05ee1b4..f787dbe 100644
+index 05ee1b4..c4f0c3f 100644
 --- a/jukebox/jukebox/download/youtube.cpp
 +++ b/jukebox/jukebox/download/youtube.cpp
-@@ -1,77 +1,130 @@
+@@ -1,77 +1,132 @@
  #include "jukebox/download/youtube.hpp"
  
  #include <algorithm>
@@ -68,7 +68,9 @@ index 05ee1b4..f787dbe 100644
 +    });
 +    if (!valid) { co_return Err("Invalid YouTube ID"); }
 +
-+    const std::filesystem::path save = Mod::get()->getSaveDir();
++    // Geode gives an asp::fs::Path holding UTF-8, convert it to a std one
++    const std::string saveDir = Mod::get()->getSaveDir().string();
++    const std::filesystem::path save(std::u8string(saveDir.begin(), saveDir.end()));
 +    const std::filesystem::path tools = save / "tools";
 +    // Separate from the "nongs" folder, so existing songs are never touched
 +    const std::filesystem::path temp = save / "yt-temp";
@@ -146,7 +148,7 @@ index 05ee1b4..f787dbe 100644
 +        co_return Err("yt-dlp failed. See yt-temp/yt-dlp.log in Jukebox's save folder.");
 +    }
 +
-+    auto data = geode::utils::file::readBinary(output);
++    auto data = geode::utils::file::readBinary(asp::fs::Path::fromWide(output.native()));
 +    std::filesystem::remove(output, ec);
 +    if (data.isErr()) { co_return Err("Couldn't read the downloaded MP3"); }
  
