@@ -379,7 +379,30 @@ Result<> IndexManager::downloadSong(int gdSongID, const std::string_view uniqueI
     for (const std::unique_ptr<YTSong>& song : nongs->youtube()) {
         if (song->metadata()->uniqueID != uniqueID) { continue; }
 
-        return Err("YouTube song downloads will be enabled in a future release!");
+        const std::string videoId = song->youtubeID();
+        if (m_urlToIDs.contains(videoId)) { return Err("That video is already downloading"); }
+        m_urlToIDs[videoId] = {gdSongID, std::string(uniqueID)};
+        event::SongDownloadProgress(gdSongID).send(
+            event::SongDownloadProgressData {gdSongID, std::string(uniqueID), 0.f}
+        );
+
+        async::spawn(
+            song->startDownload(),
+            [this, videoId, nongs, uniqueID = std::string(uniqueID)](Result<ByteVector> data) {
+                m_urlToIDs.erase(videoId);
+                // Look the song up again: it may have been deleted while downloading
+                const auto current = nongs->findSong(uniqueID);
+                if (data.isErr() || !current.has_value()) {
+                    const std::string err = data.isErr() ? data.unwrapErr() : "Song was removed";
+                    event::SongDownloadFailed(nongs->songID())
+                        .send(event::SongDownloadFailedData {nongs->songID(), uniqueID, err});
+                    return;
+                }
+                this->onDownloadFinish(current.value(), nongs, std::move(data.unwrap()));
+            }
+        );
+
+        return Ok();
     }
 
     for (const std::unique_ptr<HostedSong>& song : nongs->hosted()) {
@@ -489,6 +512,10 @@ void IndexManager::onDownloadFinish(
         auto* localSong = std::get<Song*>(source);
         localSong->setPath(path);
         event::SongDownloadFinished().send(event::SongDownloadFinishedData(std::nullopt, std::get<Song*>(source)));
+        // Save right away, so the download survives a crash
+        if (auto commitRes = destination->commit(); commitRes.isErr()) {
+            log::error("Couldn't save downloaded song: {}", commitRes.unwrapErr());
+        }
         return;
     }
 

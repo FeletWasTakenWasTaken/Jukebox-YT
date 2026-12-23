@@ -111,13 +111,6 @@ bool NongAddPopup::init(const int songID, const std::optional<Song*> replacedNon
     m_songID = songID;
     m_replacedNong = replacedNong;
 
-    if (replacedNong.has_value() && replacedNong.value()->type() == NongType::YOUTUBE) {
-        m_mainLayer->addChildAtPosition(
-            geode::Label::create("Sorry, YouTube songs are not available at the moment.", "bigFont.fnt"), Anchor::Center
-        );
-        return true;
-    }
-
     const CCSize usefulSize = {size.width, size.height - 50.0f};
     const float inputWidth = size.width;
 
@@ -496,7 +489,12 @@ void NongAddPopup::setSongType(SongType type, bool memorizePrevious) {
             break;
         }
         case SongType::YOUTUBE: {
-            return;
+            m_specialInput->setString("");
+            m_localSongMenu->setVisible(false);
+            m_specialInfoNode->updateLayout();
+            m_specialInput->setPlaceholder("YouTube URL");
+            if (!m_memoizedYoutubeInput.empty()) { m_specialInput->setString(m_memoizedYoutubeInput); }
+            break;
         }
     }
 }
@@ -504,14 +502,11 @@ void NongAddPopup::setSongType(SongType type, bool memorizePrevious) {
 void NongAddPopup::onSwitchToLocal(CCObject*) { this->setSongType(SongType::LOCAL, true); }
 
 void NongAddPopup::onSwitchToYT(CCObject*) {
-    FLAlertLayer::create(
-        "Unavailable",
-        "YouTube songs are currently <cr>unavailable</c>. "
-        "They will be enabled in a future <cb>update</c> :)",
-        "Ok"
-    )
-        ->show();
-    /*this->setSongType(SongType::YOUTUBE, true);*/
+#ifdef GEODE_IS_WINDOWS
+    this->setSongType(SongType::YOUTUBE, true);
+#else
+    FLAlertLayer::create("Unavailable", "YouTube downloads only work on Windows in this build.", "Ok")->show();
+#endif
 }
 
 void NongAddPopup::onSwitchToHosted(CCObject*) { this->setSongType(SongType::HOSTED, true); }
@@ -678,8 +673,6 @@ Result<> NongAddPopup::addLocalSong(
 geode::Result<> NongAddPopup::addYTSong(
     const std::string& songName, const std::string& artistName, const std::optional<std::string> levelName, int offset
 ) {
-    return Err("YouTube songs are coming soon :)");
-
     constexpr size_t YOUTUBE_VIDEO_ID_SIZE = 11;
 
     if (songName.empty()) { return Err("Song name is empty"); }
@@ -699,6 +692,18 @@ geode::Result<> NongAddPopup::addYTSong(
 
     if (ytID.size() != YOUTUBE_VIDEO_ID_SIZE) { return Err("Invalid YouTube video ID"); }
 
+    std::optional<asp::fs::Path> keptPath;
+    if (m_replacedNong.has_value()) {
+        // Turning another kind of song into a YouTube one would delete its file
+        if (m_replacedNong.value()->type() != NongType::YOUTUBE) {
+            return Err("Add it as a new song instead, so the old file isn't deleted.");
+        }
+        // Same video: keep the MP3 that's already downloaded
+        if (auto* old = dynamic_cast<YTSong*>(m_replacedNong.value()); old->youtubeID() == ytID) {
+            keptPath = old->path();
+        }
+    }
+
     Nongs* nongs = NongManager::get().getNongs(m_songID).value();
     auto song = YTSong {
         SongMetadata {
@@ -711,6 +716,7 @@ geode::Result<> NongAddPopup::addYTSong(
         },
         ytID,
         std::nullopt,
+        keptPath,
     };
 
     if (m_replacedNong.has_value()) {
@@ -723,6 +729,10 @@ geode::Result<> NongAddPopup::addYTSong(
         if (res.isErr()) { return Err("Failed to add song: {}", res.unwrapErr()); }
 
         event::ManualSongAdded().send(event::ManualSongAddedData {nongs, res.unwrap()});
+    }
+
+    if (auto commitRes = nongs->commit(); commitRes.isErr()) {
+        return Err("Failed to save song data: {}", commitRes.unwrapErr());
     }
 
     return Ok();

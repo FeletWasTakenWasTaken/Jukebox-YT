@@ -1,0 +1,331 @@
+diff --git a/jukebox/jukebox/download/youtube.cpp b/jukebox/jukebox/download/youtube.cpp
+index 05ee1b4..f787dbe 100644
+--- a/jukebox/jukebox/download/youtube.cpp
++++ b/jukebox/jukebox/download/youtube.cpp
+@@ -1,77 +1,130 @@
+ #include "jukebox/download/youtube.hpp"
+ 
+ #include <algorithm>
++#include <cctype>
+ #include <string>
+-#include <utility>
+ 
+ #include <Geode/Result.hpp>
++#include <Geode/loader/Log.hpp>
+ #include <Geode/loader/Mod.hpp>
+-#include <Geode/utils/general.hpp>
+-#include <Geode/utils/web.hpp>
+-#include <arc/future/Future.hpp>
+-#include <arc/util/Result.hpp>
++#include <Geode/utils/file.hpp>
++#include <arc/time/Sleep.hpp>
+ #include <fmt/format.h>
+-#include <matjson.hpp>
+ 
+-#include "jukebox/download/hosted.hpp"
++#ifdef GEODE_IS_WINDOWS
++#include <filesystem>
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <Windows.h>
++#endif
+ 
+ using namespace geode::prelude;
+-using namespace arc;
+-
+-static web::WebFuture getMetadata(const std::string& id);
+-static Result<std::string> getUrlFromMetadataPayload(web::WebResponse r);
+-static Future<Result<ByteVector>> onMetadata(web::WebResponse result);
+ 
+ namespace jukebox::download {
+ 
+-Future<Result<ByteVector>> startYoutubeDownload(const std::string& id) {
+-    if (id.length() != 11) { co_return Err("Invalid YouTube ID"); }
++#ifdef GEODE_IS_WINDOWS
+ 
+-    auto metadata = co_await getMetadata(id);
+-    co_return co_await onMetadata(std::move(metadata));
+-}
++namespace {
+ 
+-}  // namespace jukebox::download
++struct Handle {
++    HANDLE h = nullptr;
++    ~Handle() {
++        if (h && h != INVALID_HANDLE_VALUE) { CloseHandle(h); }
++    }
++};
++
++std::wstring quote(const std::filesystem::path& p) { return L"\"" + p.wstring() + L"\""; }
++
++}  // namespace
++
++arc::Future<Result<ByteVector>> startYoutubeDownload(const std::string& videoId) {
++    const std::string id = videoId;
++    const bool valid = id.size() == 11 && std::all_of(id.begin(), id.end(), [](unsigned char c) {
++        return std::isalnum(c) || c == '-' || c == '_';
++    });
++    if (!valid) { co_return Err("Invalid YouTube ID"); }
++
++    const std::filesystem::path save = Mod::get()->getSaveDir();
++    const std::filesystem::path tools = save / "tools";
++    // Separate from the "nongs" folder, so existing songs are never touched
++    const std::filesystem::path temp = save / "yt-temp";
++    std::error_code ec;
++    std::filesystem::create_directories(tools, ec);
++    std::filesystem::create_directories(temp, ec);
++
++    const std::filesystem::path output = temp / (id + ".mp3");
++    const std::filesystem::path logPath = temp / "yt-dlp.log";
++    std::filesystem::remove(output, ec);
++
++    const bool local = std::filesystem::exists(tools / "yt-dlp.exe", ec);
++    std::wstring cmd = local ? quote(tools / "yt-dlp.exe") : std::wstring(L"yt-dlp.exe");
++    cmd += L" --ignore-config --no-playlist --no-progress -x --audio-format mp3 --audio-quality 0";
++    if (std::filesystem::exists(tools / "ffmpeg.exe", ec)) { cmd += L" --ffmpeg-location " + quote(tools); }
++    if (std::filesystem::exists(tools / "deno.exe", ec)) {
++        cmd += L" --js-runtimes " + quote(L"deno:" + (tools / "deno.exe").wstring());
++    }
++    cmd += L" -o " + quote(temp / (id + ".%(ext)s"));
++    cmd += L" https://www.youtube.com/watch?v=" + std::wstring(id.begin(), id.end());
++
++    SECURITY_ATTRIBUTES sa {sizeof(sa), nullptr, TRUE};
++    Handle logFile {CreateFileW(
++        logPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr
++    )};
++
++    // Closing the job also kills ffmpeg and any other child process
++    Handle job {CreateJobObjectW(nullptr, nullptr)};
++    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits {};
++    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
++    SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
++
++    STARTUPINFOW si {};
++    si.cb = sizeof(si);
++    si.dwFlags = STARTF_USESTDHANDLES;
++    si.hStdOutput = logFile.h;
++    si.hStdError = logFile.h;
++    PROCESS_INFORMATION pi {};
++
++    if (!CreateProcessW(
++            nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi
++        )) {
++        co_return Err(fmt::format("Couldn't start yt-dlp (error {}). Is yt-dlp.exe installed?", GetLastError()));
++    }
+ 
+-Result<std::string> getUrlFromMetadataPayload(web::WebResponse r) {
+-    if (!r.ok()) { return Err("cobalt metadata query failed with status code {}", r.code()); }
++    Handle process {pi.hProcess};
++    Handle thread {pi.hThread};
++    AssignProcessToJobObject(job.h, process.h);
++    ResumeThread(thread.h);
+ 
+-    Result<matjson::Value> jsonRes = r.json();
+-    if (jsonRes.isErr()) { return Err("cobalt metadata query returned invalid JSON"); }
++    const int seconds = (std::max)(Mod::get()->getSettingValue<int>("download-timeout"), 300);
++    const ULONGLONG deadline = GetTickCount64() + seconds * 1000ULL;
+ 
+-    const matjson::Value& payload = jsonRes.unwrap();
+-    if (!payload.contains("status") || !payload["status"].isString() ||
+-        payload["status"].asString().unwrap() != "stream") {
+-        return Err("Invalid metadata status");
++    while (WaitForSingleObject(process.h, 0) == WAIT_TIMEOUT) {
++        if (GetTickCount64() > deadline) { co_return Err("yt-dlp took too long and was stopped"); }
++        co_await arc::sleep(asp::time::Duration::fromMillis(200));
+     }
+ 
+-    if (!payload.contains("url") || !payload["url"].isString()) { return Err("No download URL returned"); }
++    DWORD code = 1;
++    GetExitCodeProcess(process.h, &code);
+ 
+-    return Ok(payload["url"].asString().unwrap());
+-}
++    if (code != 0 || !std::filesystem::exists(output, ec)) {
++        log::error("yt-dlp failed with code {}. Log: {}", code, logPath);
++        co_return Err("yt-dlp failed. See yt-temp/yt-dlp.log in Jukebox's save folder.");
++    }
++
++    auto data = geode::utils::file::readBinary(output);
++    std::filesystem::remove(output, ec);
++    if (data.isErr()) { co_return Err("Couldn't read the downloaded MP3"); }
+ 
+-web::WebFuture getMetadata(const std::string& id) {
+-    int timeout = Mod::get()->getSettingValue<int>("download-timeout");
+-
+-    timeout = std::max(timeout, 30);
+-
+-    return web::WebRequest()
+-        .timeout(asp::time::Duration::fromSecs(timeout))
+-        .bodyJSON(
+-            matjson::makeObject({
+-                {"url", fmt::format("https://www.youtube.com/watch?v={}", id)},
+-                {"aFormat", "mp3"},
+-                {"isAudioOnly", "true"},
+-            })
+-        )
+-        .header("Accept", "application/json")
+-        .header("Content-Type", "application/json")
+-        .post("https://api.cobalt.tools/api/json");
++    co_return Ok(std::move(data).unwrap());
+ }
+ 
+-Future<Result<ByteVector>> onMetadata(web::WebResponse result) {
+-    Result<std::string> res = getUrlFromMetadataPayload(std::move(result));
+-    if (res.isErr()) { co_return Err(res.unwrapErr()); }
++#else
+ 
+-    co_return co_await jukebox::download::startHostedDownload(res.unwrap());
++arc::Future<Result<ByteVector>> startYoutubeDownload(const std::string&) {
++    co_return Err("YouTube downloads only work on Windows in this build");
+ }
++
++#endif
++
++}  // namespace jukebox::download
+diff --git a/jukebox/jukebox/managers/index_manager.cpp b/jukebox/jukebox/managers/index_manager.cpp
+index bf2bd96..e7bf59a 100644
+--- a/jukebox/jukebox/managers/index_manager.cpp
++++ b/jukebox/jukebox/managers/index_manager.cpp
+@@ -379,7 +379,30 @@ Result<> IndexManager::downloadSong(int gdSongID, const std::string_view uniqueI
+     for (const std::unique_ptr<YTSong>& song : nongs->youtube()) {
+         if (song->metadata()->uniqueID != uniqueID) { continue; }
+ 
+-        return Err("YouTube song downloads will be enabled in a future release!");
++        const std::string videoId = song->youtubeID();
++        if (m_urlToIDs.contains(videoId)) { return Err("That video is already downloading"); }
++        m_urlToIDs[videoId] = {gdSongID, std::string(uniqueID)};
++        event::SongDownloadProgress(gdSongID).send(
++            event::SongDownloadProgressData {gdSongID, std::string(uniqueID), 0.f}
++        );
++
++        async::spawn(
++            song->startDownload(),
++            [this, videoId, nongs, uniqueID = std::string(uniqueID)](Result<ByteVector> data) {
++                m_urlToIDs.erase(videoId);
++                // Look the song up again: it may have been deleted while downloading
++                const auto current = nongs->findSong(uniqueID);
++                if (data.isErr() || !current.has_value()) {
++                    const std::string err = data.isErr() ? data.unwrapErr() : "Song was removed";
++                    event::SongDownloadFailed(nongs->songID())
++                        .send(event::SongDownloadFailedData {nongs->songID(), uniqueID, err});
++                    return;
++                }
++                this->onDownloadFinish(current.value(), nongs, std::move(data.unwrap()));
++            }
++        );
++
++        return Ok();
+     }
+ 
+     for (const std::unique_ptr<HostedSong>& song : nongs->hosted()) {
+@@ -489,6 +512,10 @@ void IndexManager::onDownloadFinish(
+         auto* localSong = std::get<Song*>(source);
+         localSong->setPath(path);
+         event::SongDownloadFinished().send(event::SongDownloadFinishedData(std::nullopt, std::get<Song*>(source)));
++        // Save right away, so the download survives a crash
++        if (auto commitRes = destination->commit(); commitRes.isErr()) {
++            log::error("Couldn't save downloaded song: {}", commitRes.unwrapErr());
++        }
+         return;
+     }
+ 
+diff --git a/jukebox/jukebox/ui/nong_add_popup.cpp b/jukebox/jukebox/ui/nong_add_popup.cpp
+index 44b7ffb..492d987 100644
+--- a/jukebox/jukebox/ui/nong_add_popup.cpp
++++ b/jukebox/jukebox/ui/nong_add_popup.cpp
+@@ -111,13 +111,6 @@ bool NongAddPopup::init(const int songID, const std::optional<Song*> replacedNon
+     m_songID = songID;
+     m_replacedNong = replacedNong;
+ 
+-    if (replacedNong.has_value() && replacedNong.value()->type() == NongType::YOUTUBE) {
+-        m_mainLayer->addChildAtPosition(
+-            geode::Label::create("Sorry, YouTube songs are not available at the moment.", "bigFont.fnt"), Anchor::Center
+-        );
+-        return true;
+-    }
+-
+     const CCSize usefulSize = {size.width, size.height - 50.0f};
+     const float inputWidth = size.width;
+ 
+@@ -496,7 +489,12 @@ void NongAddPopup::setSongType(SongType type, bool memorizePrevious) {
+             break;
+         }
+         case SongType::YOUTUBE: {
+-            return;
++            m_specialInput->setString("");
++            m_localSongMenu->setVisible(false);
++            m_specialInfoNode->updateLayout();
++            m_specialInput->setPlaceholder("YouTube URL");
++            if (!m_memoizedYoutubeInput.empty()) { m_specialInput->setString(m_memoizedYoutubeInput); }
++            break;
+         }
+     }
+ }
+@@ -504,14 +502,11 @@ void NongAddPopup::setSongType(SongType type, bool memorizePrevious) {
+ void NongAddPopup::onSwitchToLocal(CCObject*) { this->setSongType(SongType::LOCAL, true); }
+ 
+ void NongAddPopup::onSwitchToYT(CCObject*) {
+-    FLAlertLayer::create(
+-        "Unavailable",
+-        "YouTube songs are currently <cr>unavailable</c>. "
+-        "They will be enabled in a future <cb>update</c> :)",
+-        "Ok"
+-    )
+-        ->show();
+-    /*this->setSongType(SongType::YOUTUBE, true);*/
++#ifdef GEODE_IS_WINDOWS
++    this->setSongType(SongType::YOUTUBE, true);
++#else
++    FLAlertLayer::create("Unavailable", "YouTube downloads only work on Windows in this build.", "Ok")->show();
++#endif
+ }
+ 
+ void NongAddPopup::onSwitchToHosted(CCObject*) { this->setSongType(SongType::HOSTED, true); }
+@@ -678,8 +673,6 @@ Result<> NongAddPopup::addLocalSong(
+ geode::Result<> NongAddPopup::addYTSong(
+     const std::string& songName, const std::string& artistName, const std::optional<std::string> levelName, int offset
+ ) {
+-    return Err("YouTube songs are coming soon :)");
+-
+     constexpr size_t YOUTUBE_VIDEO_ID_SIZE = 11;
+ 
+     if (songName.empty()) { return Err("Song name is empty"); }
+@@ -699,6 +692,18 @@ geode::Result<> NongAddPopup::addYTSong(
+ 
+     if (ytID.size() != YOUTUBE_VIDEO_ID_SIZE) { return Err("Invalid YouTube video ID"); }
+ 
++    std::optional<asp::fs::Path> keptPath;
++    if (m_replacedNong.has_value()) {
++        // Turning another kind of song into a YouTube one would delete its file
++        if (m_replacedNong.value()->type() != NongType::YOUTUBE) {
++            return Err("Add it as a new song instead, so the old file isn't deleted.");
++        }
++        // Same video: keep the MP3 that's already downloaded
++        if (auto* old = dynamic_cast<YTSong*>(m_replacedNong.value()); old->youtubeID() == ytID) {
++            keptPath = old->path();
++        }
++    }
++
+     Nongs* nongs = NongManager::get().getNongs(m_songID).value();
+     auto song = YTSong {
+         SongMetadata {
+@@ -711,6 +716,7 @@ geode::Result<> NongAddPopup::addYTSong(
+         },
+         ytID,
+         std::nullopt,
++        keptPath,
+     };
+ 
+     if (m_replacedNong.has_value()) {
+@@ -725,6 +731,10 @@ geode::Result<> NongAddPopup::addYTSong(
+         event::ManualSongAdded().send(event::ManualSongAddedData {nongs, res.unwrap()});
+     }
+ 
++    if (auto commitRes = nongs->commit(); commitRes.isErr()) {
++        return Err("Failed to save song data: {}", commitRes.unwrapErr());
++    }
++
+     return Ok();
+ }
+ 
