@@ -1,0 +1,32 @@
+name: Build Jukebox (Windows)
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get the patch
+        uses: actions/checkout@v7
+
+      - name: Get official Jukebox 3.9.1
+        uses: actions/checkout@v7
+        with:
+          repository: Fleeym/jukebox
+          ref: v3.9.1
+          path: source
+
+      - name: Apply the YouTube patch
+        run: git -C source apply --verbose --ignore-whitespace ../youtube.patch
+
+      - name: Build
+        uses: geode-sdk/build-geode-mod-docker@v1
+        with:
+          path: source
+          export-pdb: true
+          upload: true
+          sdk: given
+          target: win
+          build-config: RelWithDebInfo
